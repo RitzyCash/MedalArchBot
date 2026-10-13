@@ -1,21 +1,33 @@
 import discord
-import requests
-import re
+import html
 import io
 import json
 import os
+import re
+import requests
 import yt_dlp
-from datetime import datetime
+from urllib.parse import urljoin, urlparse
 
 intents = discord.Intents.default()
 intents.message_content = True
 client = discord.Client(intents=intents)
 
-# Configuration
-DISCORD_BOT_TOKEN = "MTU0NDM0NDg1MDc1MTU1MzYwNg.G-GGp5.l7qj6BqW9Repqp7uGoR1ewXMeWWTYsHCcXzvI8"
-WEBHOOK_URL = "https://discord.com/api/webhooks/1544746716065042613/8SwF-5kfvzRAnGnppAgzbxwD63KCpalLh6JZzX5cr_o-jXbfIBx6mI1QegPGTLravy-r"
-TARGET_CHANNEL_ID = 1494836456982708425  # Replace with your numeric Channel ID
+# Configuration. Keep credentials in the environment rather than in source control.
+DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN")
+WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
+TARGET_CHANNEL_ID = int(os.getenv("DISCORD_TARGET_CHANNEL_ID", "1494836456982708425"))
 DB_FILE = "processed_clips.json"
+
+# Discord's current default upload limit is 20 MiB for bots and webhooks. The
+# effective limit can vary by context, so allow an override. Set to 0 to always
+# post external links instead of attaching video files to Discord.
+DISCORD_MAX_UPLOAD_BYTES = int(os.getenv("DISCORD_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
+
+PONE_RS_UPLOAD_URL = "https://pone.rs/upload"
+UPLOADBAY_UPLOAD_URL = "https://uploadbay.net/upload.php"
+UPLOADBAY_ROOT_URL = "https://uploadbay.net/"
+UPLOAD_TIMEOUT = (10, 300)
+DOWNLOAD_TIMEOUT = (10, 180)
 
 # --- DATABASE HELPERS ---
 def load_processed_clips():
@@ -28,6 +40,7 @@ def load_processed_clips():
         print(f"[ERROR] Failed to load database: {e}")
         return set()
 
+
 def save_processed_clip(medal_url):
     processed = load_processed_clips()
     processed.add(medal_url)
@@ -37,48 +50,266 @@ def save_processed_clip(medal_url):
     except Exception as e:
         print(f"[ERROR] Failed to save to database: {e}")
 
-# --- PONE.RS UPLOADER ---
-def upload_to_poners(video_bytes, filename="clip.mp4"):
+
+# --- EXTERNAL ARCHIVE UPLOADERS ---
+def upload_to_poners(video_bytes, filename="clip.mp4", content_type="video/mp4"):
     try:
-        files = {'files[]': (filename, video_bytes, 'video/mp4')}
-        res = requests.post("https://pone.rs/upload", files=files)
-        
-        if res.status_code == 200:
-            data = res.json()
-            if isinstance(data, list) and len(data) > 0:
-                return data[0].get("url")
-            elif isinstance(data, dict):
-                return data.get("url") or data.get("files", [{}])[0].get("url")
+        files = {"files[]": (filename, video_bytes, content_type)}
+        res = requests.post(PONE_RS_UPLOAD_URL, files=files, timeout=UPLOAD_TIMEOUT)
+        res.raise_for_status()
+        data = res.json()
+
+        if isinstance(data, list) and data:
+            return data[0].get("url") if isinstance(data[0], dict) else None
+        if isinstance(data, dict):
+            direct_url = data.get("url")
+            if direct_url:
+                return direct_url
+            uploaded_files = data.get("files")
+            if isinstance(uploaded_files, list) and uploaded_files and isinstance(uploaded_files[0], dict):
+                return uploaded_files[0].get("url")
+            if isinstance(uploaded_files, dict):
+                return uploaded_files.get("url")
     except Exception as e:
         print(f"[ERROR] pone.rs upload failed: {e}")
     return None
 
+
+def _normalize_uploadbay_url(candidate):
+    """Accept only share URLs hosted by Uploadbay, not its upload form URL."""
+    if not isinstance(candidate, str):
+        return None
+
+    candidate = html.unescape(candidate.strip()).rstrip(".,;)]}")
+    if not candidate:
+        return None
+
+    if candidate.startswith("//"):
+        candidate = "https:" + candidate
+    elif candidate.startswith("/"):
+        candidate = urljoin(UPLOADBAY_ROOT_URL, candidate)
+    elif re.match(r"^(?:www\.)?uploadbay\.net(?:/|$)", candidate, re.IGNORECASE):
+        candidate = "https://" + candidate
+
+    parsed = urlparse(candidate)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if host != "uploadbay.net" and not host.endswith(".uploadbay.net"):
+        return None
+    if parsed.path.rstrip("/").lower() in ("", "/upload.php"):
+        return None
+    return candidate
+
+
+def _iter_upload_url_candidates(value):
+    """Walk common JSON response shapes and yield possible upload URLs."""
+    if isinstance(value, dict):
+        preferred_keys = ("url", "share_url", "download_url", "file_url", "link", "files", "data")
+        seen_keys = set()
+        for key in preferred_keys:
+            if key in value:
+                seen_keys.add(key)
+                yield from _iter_upload_url_candidates(value[key])
+        for key, nested_value in value.items():
+            if key not in seen_keys:
+                yield from _iter_upload_url_candidates(nested_value)
+    elif isinstance(value, (list, tuple)):
+        for nested_value in value:
+            yield from _iter_upload_url_candidates(nested_value)
+    elif isinstance(value, str):
+        yield value
+
+
+def _extract_uploadbay_url(response):
+    """Extract the public share link from JSON, plain text, or HTML responses."""
+    try:
+        response_data = response.json()
+    except (ValueError, TypeError, AttributeError):
+        response_data = None
+
+    for candidate in _iter_upload_url_candidates(response_data):
+        upload_url = _normalize_uploadbay_url(candidate)
+        if upload_url:
+            return upload_url
+
+    response_text = getattr(response, "text", "") or ""
+    # PHP upload handlers commonly return a URL in plain text or an anchor.
+    html_candidates = re.findall(
+        r'''(?:href|data-url)\s*=\s*["']([^"']+)["']''',
+        response_text,
+        re.IGNORECASE,
+    )
+    for candidate in html_candidates:
+        upload_url = _normalize_uploadbay_url(candidate)
+        if upload_url:
+            return upload_url
+
+    text_urls = re.findall(
+        r'''https?://(?:[\w-]+\.)*uploadbay\.net[^\s<>"']*''',
+        response_text,
+        re.IGNORECASE,
+    )
+    for candidate in text_urls:
+        upload_url = _normalize_uploadbay_url(candidate)
+        if upload_url:
+            return upload_url
+
+    # Some upload handlers redirect to the share page after saving the file.
+    upload_url = _normalize_uploadbay_url(getattr(response, "url", ""))
+    if upload_url:
+        return upload_url
+    return None
+
+
+def upload_to_uploadbay(video_bytes, filename="clip.mp4", content_type="video/mp4"):
+    """Upload using Uploadbay's fileToUpload multipart field without a hard-coded browser cookie."""
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "X-Requested-With": "XMLHttpRequest",
+        "Origin": "https://uploadbay.net",
+        "Referer": UPLOADBAY_ROOT_URL,
+    }
+    try:
+        files = {"fileToUpload": (filename, io.BytesIO(video_bytes), content_type)}
+        res = requests.post(
+            UPLOADBAY_UPLOAD_URL,
+            files=files,
+            headers=headers,
+            timeout=UPLOAD_TIMEOUT,
+        )
+        res.raise_for_status()
+        upload_url = _extract_uploadbay_url(res)
+        if upload_url:
+            print(f"[SUCCESS] Uploadbay URL: {upload_url}")
+            return upload_url
+        print("[ERROR] Uploadbay accepted the request, but no share URL was found in its response.")
+    except Exception as e:
+        print(f"[ERROR] Uploadbay upload failed: {e}")
+    return None
+
+
+# --- DISCORD WEBHOOK HELPERS ---
+def make_discord_payload(clip_data, medal_url, poners_url=None, uploadbay_url=None, external_only=False):
+    title = str(clip_data.get("title") or "Untitled Clip")[:256]
+    creator = str(clip_data.get("creator") or "Unknown User")[:1024]
+    fields = [
+        {"name": "Creator", "value": creator, "inline": True},
+        {"name": "Uploaded On", "value": str(clip_data.get("upload_date") or "Unknown Date")[:1024], "inline": True},
+        {"name": "Source Link", "value": f"[Original Clip]({medal_url})", "inline": True},
+    ]
+    if poners_url:
+        fields.append({"name": "pone.rs Archive", "value": f"[Open archived clip]({poners_url})", "inline": False})
+    if uploadbay_url:
+        fields.append({"name": "Uploadbay Archive", "value": f"[Open archived clip]({uploadbay_url})", "inline": False})
+
+    embed = {
+        "title": title,
+        "color": 16711680,
+        "fields": fields,
+    }
+    if external_only:
+        embed["description"] = "This clip is too large to attach to Discord; use the archive links below."
+
+    return {"embeds": [embed]}
+
+
+def post_to_discord(payload, video_bytes=None, filename="clip.mp4", content_type="video/mp4"):
+    if not WEBHOOK_URL:
+        print("[ERROR] DISCORD_WEBHOOK_URL is not configured.")
+        return None
+
+    try:
+        if video_bytes is None:
+            return requests.post(WEBHOOK_URL, json=payload, timeout=DOWNLOAD_TIMEOUT)
+
+        files = {"file": (filename, io.BytesIO(video_bytes), content_type)}
+        data = {"payload_json": json.dumps(payload)}
+        return requests.post(
+            WEBHOOK_URL,
+            data=data,
+            files=files,
+            timeout=UPLOAD_TIMEOUT,
+        )
+    except requests.RequestException as e:
+        print(f"[ERROR] Discord webhook request failed: {e}")
+        return None
+
+
+def is_discord_upload_too_large(response):
+    """Recognize Discord's standard 413/40005 errors and equivalent messages."""
+    if response is None:
+        return False
+    if getattr(response, "status_code", None) == 413:
+        return True
+
+    try:
+        error_data = response.json()
+    except (ValueError, TypeError, AttributeError):
+        error_data = {}
+
+    if isinstance(error_data, dict) and str(error_data.get("code")) == "40005":
+        return True
+
+    error_text = " ".join(
+        str(part)
+        for part in (
+            getattr(response, "text", ""),
+            error_data.get("message", "") if isinstance(error_data, dict) else "",
+            error_data.get("error", "") if isinstance(error_data, dict) else "",
+        )
+    ).lower()
+    return bool(
+        re.search(
+            r"request entity too large|payload too large|file.{0,40}too large|"
+            r"too large.{0,40}file|maximum.{0,40}(?:file|upload|size)|"
+            r"exceeds?.{0,40}(?:limit|maximum|size)",
+            error_text,
+        )
+    )
+
+
+def discord_post_succeeded(response):
+    return response is not None and getattr(response, "status_code", None) in (200, 204)
+
+
 # --- MEDAL EXTRACTOR ---
 def get_medal_clip_data(medal_url):
     ydl_opts = {
-        'quiet': True,
-        'no_warnings': True,
-        'format': 'best',
+        "quiet": True,
+        "no_warnings": True,
+        "format": "best",
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(medal_url, download=False)
-            
+
             # Format the raw upload date string (YYYYMMDD -> YYYY-MM-DD)
             raw_date = info.get("upload_date")
             formatted_date = "Unknown Date"
             if raw_date and len(raw_date) == 8:
                 formatted_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:]}"
 
+            extension = re.sub(r"[^a-zA-Z0-9]", "", str(info.get("ext") or "mp4")).lower() or "mp4"
+            content_type = {
+                "mp4": "video/mp4",
+                "mov": "video/quicktime",
+                "qt": "video/quicktime",
+                "webm": "video/webm",
+            }.get(extension, "application/octet-stream")
+
             return {
                 "title": info.get("title", "Untitled Clip"),
                 "creator": info.get("uploader", "Unknown User"),
                 "upload_date": formatted_date,
-                "video_url": info.get("url")
+                "video_url": info.get("url"),
+                "filename": f"clip.{extension}",
+                "content_type": content_type,
             }
     except Exception as e:
         print(f"[ERROR] yt-dlp failed to extract clip: {e}")
         return None
+
 
 # --- PROCESS AND UPLOAD ---
 async def process_medal_url(medal_url):
@@ -88,61 +319,102 @@ async def process_medal_url(medal_url):
 
     print(f"[INFO] Processing new clip: {medal_url}")
     clip_data = get_medal_clip_data(medal_url)
-    
-    if clip_data and clip_data["video_url"]:
-        print(f"[INFO] Extract successful! Downloading clip: {clip_data['title']}")
-        video_res = requests.get(clip_data["video_url"])
-        
-        if video_res.status_code == 200:
-            video_bytes = video_res.content
-            
-            print("[INFO] Uploading backup copy to pone.rs...")
-            poners_url = upload_to_poners(video_bytes)
-            if poners_url:
-                print(f"[SUCCESS] pone.rs Backup URL: {poners_url}")
 
-            # Build Embed Fields with Creator, Date, Source, and pone.rs Mirror
-            fields = [
-                {"name": "Creator", "value": clip_data["creator"], "inline": True},
-                {"name": "Uploaded On", "value": clip_data["upload_date"], "inline": True},
-                {"name": "Source Link", "value": f"[Original Clip]({medal_url})", "inline": True}
-            ]
-            if poners_url:
-                fields.append({"name": "Backup Mirror", "value": f"[pone.rs Permanent Link]({poners_url})", "inline": False})
-
-            payload = {
-                "embeds": [{
-                    "title": clip_data["title"],
-                    "color": 16711680,
-                    "fields": fields
-                }]
-            }
-            
-            video_file = io.BytesIO(video_bytes)
-            files = {
-                'file': ('clip.mp4', video_file, 'video/mp4'),
-                'payload_json': (None, json.dumps(payload), 'application/json')
-            }
-            
-            post_res = requests.post(WEBHOOK_URL, files=files)
-            if post_res.status_code in [200, 204]:
-                print("[SUCCESS] Posted video to Discord Webhook successfully!")
-                save_processed_clip(medal_url)
-                return True
-            else:
-                print(f"[ERROR] Webhook upload failed with status {post_res.status_code}: {post_res.text}")
-    else:
+    if not clip_data or not clip_data.get("video_url"):
         print("[ERROR] Could not extract direct video URL.")
+        return False
+
+    print(f"[INFO] Extract successful! Downloading clip: {clip_data['title']}")
+    try:
+        video_res = requests.get(clip_data["video_url"], timeout=DOWNLOAD_TIMEOUT)
+        video_res.raise_for_status()
+    except requests.RequestException as e:
+        print(f"[ERROR] Failed to download clip: {e}")
+        return False
+
+    video_bytes = video_res.content
+    filename = clip_data.get("filename", "clip.mp4")
+    content_type = clip_data.get("content_type", "video/mp4")
+
+    print("[INFO] Uploading backup copy to pone.rs...")
+    poners_url = upload_to_poners(video_bytes, filename, content_type)
+    if poners_url:
+        print(f"[SUCCESS] pone.rs Backup URL: {poners_url}")
+
+    exceeds_configured_limit = len(video_bytes) > DISCORD_MAX_UPLOAD_BYTES
+    uploadbay_url = None
+    if exceeds_configured_limit:
+        print(
+            f"[INFO] Clip is {len(video_bytes)} bytes, over the Discord attachment limit "
+            f"({DISCORD_MAX_UPLOAD_BYTES} bytes); skipping the Discord file upload."
+        )
+        print("[INFO] Uploading a second archive copy to Uploadbay...")
+        uploadbay_url = upload_to_uploadbay(video_bytes, filename, content_type)
+
+        if not poners_url and not uploadbay_url:
+            print("[ERROR] No external archive upload succeeded; leaving the clip unprocessed for retry.")
+            return False
+
+    payload = make_discord_payload(
+        clip_data,
+        medal_url,
+        poners_url=poners_url,
+        uploadbay_url=uploadbay_url,
+        external_only=exceeds_configured_limit,
+    )
+    post_res = post_to_discord(
+        payload,
+        video_bytes=None if exceeds_configured_limit else video_bytes,
+        filename=filename,
+        content_type=content_type,
+    )
+
+    if discord_post_succeeded(post_res):
+        print("[SUCCESS] Posted clip archive to Discord successfully!")
+        save_processed_clip(medal_url)
+        return True
+
+    # The actual webhook limit can be lower than the configured threshold. If
+    # Discord rejects an attachment for its size, retry as a link-only embed.
+    if not exceeds_configured_limit and is_discord_upload_too_large(post_res):
+        print("[INFO] Discord rejected the attachment as too large; retrying with archive links only.")
+        uploadbay_url = upload_to_uploadbay(video_bytes, filename, content_type)
+        if not poners_url and not uploadbay_url:
+            print("[ERROR] No external archive upload succeeded; leaving the clip unprocessed for retry.")
+            return False
+
+        link_payload = make_discord_payload(
+            clip_data,
+            medal_url,
+            poners_url=poners_url,
+            uploadbay_url=uploadbay_url,
+            external_only=True,
+        )
+        link_post_res = post_to_discord(link_payload)
+        if discord_post_succeeded(link_post_res):
+            print("[SUCCESS] Posted link-only archive to Discord successfully!")
+            save_processed_clip(medal_url)
+            return True
+        if link_post_res is not None:
+            print(
+                f"[ERROR] Link-only webhook post failed with status "
+                f"{link_post_res.status_code}: {link_post_res.text}"
+            )
+        return False
+
+    if post_res is not None:
+        print(f"[ERROR] Webhook upload failed with status {post_res.status_code}: {post_res.text}")
     return False
+
 
 # --- DISCORD BOT EVENTS ---
 @client.event
 async def on_ready():
     print(f"[READY] Logged in as {client.user} (ID: {client.user.id})")
-    
+
     channel = client.get_channel(TARGET_CHANNEL_ID)
     if not channel:
-        print("[ERROR] Target channel not found. Check TARGET_CHANNEL_ID.")
+        print("[ERROR] Target channel not found. Check DISCORD_TARGET_CHANNEL_ID.")
         return
 
     processed_clips = load_processed_clips()
@@ -156,21 +428,24 @@ async def on_ready():
     found_count = 0
     async for msg in channel.history(limit=200, oldest_first=True):
         if "medal.tv/" in msg.content and "/clips/" in msg.content:
-            urls = re.findall(r'https?://[^\s]+', msg.content)
+            urls = re.findall(r"https?://[^\s]+", msg.content)
             medal_url = next((u for u in urls if "medal.tv" in u), None)
-            
+
             if medal_url:
                 if first_run:
                     save_processed_clip(medal_url)
                     found_count += 1
-                else:
-                    if medal_url not in processed_clips:
-                        await process_medal_url(medal_url)
+                elif medal_url not in processed_clips:
+                    await process_medal_url(medal_url)
 
     if first_run:
-        print(f"[INITIALIZATION COMPLETE] Marked {found_count} existing clips as archived. Future clips will now auto-upload.")
+        print(
+            f"[INITIALIZATION COMPLETE] Marked {found_count} existing clips as archived. "
+            "Future clips will now auto-upload."
+        )
     else:
         print("[CATCH-UP COMPLETE] Finished catching up on offline messages.")
+
 
 @client.event
 async def on_message(message):
@@ -181,10 +456,22 @@ async def on_message(message):
         return
 
     if "medal.tv/" in message.content and "/clips/" in message.content:
-        urls = re.findall(r'https?://[^\s]+', message.content)
+        urls = re.findall(r"https?://[^\s]+", message.content)
         medal_url = next((u for u in urls if "medal.tv" in u), None)
-        
+
         if medal_url:
             await process_medal_url(medal_url)
 
-client.run(DISCORD_BOT_TOKEN)
+
+def run_bot():
+    if not DISCORD_BOT_TOKEN:
+        raise RuntimeError("Set the DISCORD_BOT_TOKEN environment variable before starting the bot.")
+    if not WEBHOOK_URL:
+        raise RuntimeError("Set the DISCORD_WEBHOOK_URL environment variable before starting the bot.")
+    if DISCORD_MAX_UPLOAD_BYTES < 0:
+        raise RuntimeError("DISCORD_MAX_UPLOAD_BYTES must be zero or greater.")
+    client.run(DISCORD_BOT_TOKEN)
+
+
+if __name__ == "__main__":
+    run_bot()

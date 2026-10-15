@@ -112,13 +112,24 @@ class VideoEmbedTests(unittest.TestCase):
             ["https://u.pone.rs/abc123.mp4"],
         )
 
-    def test_uploadbay_share_link_gets_the_file_name_appended(self):
+    def test_uploadbay_direct_link_is_used_as_is(self):
+        # Uploadbay hands out direct links such as
+        # https://uploadbay.net/uploads/NfXEijADl.mp4
         self.assertEqual(
             main._direct_video_candidates(
-                "https://uploadbay.net/download/abc123",
+                "https://uploadbay.net/uploads/NfXEijADl.mp4",
                 "clip.mp4",
             ),
-            ["https://uploadbay.net/download/abc123/clip.mp4"],
+            ["https://uploadbay.net/uploads/NfXEijADl.mp4"],
+        )
+
+    def test_uploadbay_link_without_extension_gets_it_restored(self):
+        self.assertEqual(
+            main._direct_video_candidates(
+                "https://uploadbay.net/uploads/NfXEijADl",
+                "clip.mp4",
+            ),
+            ["https://uploadbay.net/uploads/NfXEijADl.mp4"],
         )
 
     def test_unusable_share_link_has_no_candidates(self):
@@ -135,7 +146,7 @@ class VideoEmbedTests(unittest.TestCase):
             close=lambda: None,
         )
 
-        self.assertTrue(main._probe_video_url("https://uploadbay.net/download/abc123/clip.mp4"))
+        self.assertTrue(main._probe_video_url("https://uploadbay.net/uploads/NfXEijADl.mp4"))
 
     @patch("main.requests.get")
     def test_probe_rejects_an_html_landing_page(self, get):
@@ -145,18 +156,24 @@ class VideoEmbedTests(unittest.TestCase):
             close=lambda: None,
         )
 
-        self.assertFalse(main._probe_video_url("https://uploadbay.net/download/abc123"))
+        self.assertFalse(main._probe_video_url("https://uploadbay.net/uploads/NfXEijADl.mp4"))
 
     @patch("main._probe_video_url", return_value=True)
     def test_resolve_returns_the_first_playable_candidate(self, probe):
-        result = main.resolve_video_embed_url("https://uploadbay.net/download/abc123", "clip.mp4")
-        self.assertEqual(result, "https://uploadbay.net/download/abc123/clip.mp4")
-        probe.assert_called_once_with("https://uploadbay.net/download/abc123/clip.mp4")
+        result = main.resolve_video_embed_url(
+            "https://uploadbay.net/uploads/NfXEijADl.mp4",
+            "clip.mp4",
+        )
+        self.assertEqual(result, "https://uploadbay.net/uploads/NfXEijADl.mp4")
+        probe.assert_called_once_with("https://uploadbay.net/uploads/NfXEijADl.mp4")
 
     @patch("main._probe_video_url", return_value=False)
     def test_resolve_returns_none_when_nothing_is_playable(self, probe):
         self.assertIsNone(
-            main.resolve_video_embed_url("https://uploadbay.net/download/abc123", "clip.mp4")
+            main.resolve_video_embed_url(
+                "https://uploadbay.net/uploads/NfXEijADl.mp4",
+                "clip.mp4",
+            )
         )
 
 
@@ -214,20 +231,20 @@ class OversizedClipTests(unittest.TestCase):
         patches = self._patch_common()
         with patches[0], patches[1], patches[2], patches[3], patches[4] as save_processed, \
                 patch.object(main, "DISCORD_MAX_UPLOAD_BYTES", len(self.download_response.content) - 1), \
-                patch.object(main, "upload_to_uploadbay", return_value="https://uploadbay.net/download/abc123"), \
+                patch.object(main, "upload_to_uploadbay", return_value="https://uploadbay.net/uploads/NfXEijADl.mp4"), \
                 patch.object(
                     main,
                     "resolve_video_embed_url",
-                    return_value="https://uploadbay.net/download/abc123/clip.mp4",
+                    return_value="https://uploadbay.net/uploads/NfXEijADl.mp4",
                 ) as resolve, \
                 patch.object(main, "post_to_discord", return_value=self.success_response) as post:
             result = asyncio.run(main.process_medal_url(self.clip_url))
 
         self.assertTrue(result)
         # The Uploadbay copy is the source of the player by default.
-        resolve.assert_called_once_with("https://uploadbay.net/download/abc123", "clip.mp4")
+        resolve.assert_called_once_with("https://uploadbay.net/uploads/NfXEijADl.mp4", "clip.mp4")
         payload = post.call_args.args[0]
-        self.assertIn("https://uploadbay.net/download/abc123/clip.mp4", payload["content"])
+        self.assertIn("https://uploadbay.net/uploads/NfXEijADl.mp4", payload["content"])
         # The link stays in the embed as well, as a clickable field.
         embed = payload["embeds"][0]
         self.assertIn("Uploadbay Archive", [field["name"] for field in embed["fields"]])
@@ -245,12 +262,12 @@ class OversizedClipTests(unittest.TestCase):
                 patch.object(
                     main,
                     "upload_to_uploadbay",
-                    return_value="https://uploadbay.net/download/abc123",
+                    return_value="https://uploadbay.net/uploads/NfXEijADl.mp4",
                 ) as uploadbay, \
                 patch.object(
                     main,
                     "resolve_video_embed_url",
-                    return_value="https://uploadbay.net/download/abc123/clip.mp4",
+                    return_value="https://uploadbay.net/uploads/NfXEijADl.mp4",
                 ), \
                 patch.object(
                     main,
@@ -264,14 +281,14 @@ class OversizedClipTests(unittest.TestCase):
         uploadbay.assert_called_once()
         self.assertEqual(post.call_count, 2)
         retry_payload = post.call_args_list[1].args[0]
-        self.assertIn("https://uploadbay.net/download/abc123/clip.mp4", retry_payload["content"])
+        self.assertIn("https://uploadbay.net/uploads/NfXEijADl.mp4", retry_payload["content"])
         save_processed.assert_called_once_with(self.clip_url)
 
     def test_video_embed_source_can_switch_to_poners(self):
         patches = self._patch_common()
         with patches[0], patches[1], patches[2], patches[3], patches[4], \
                 patch.object(main, "DISCORD_MAX_UPLOAD_BYTES", len(self.download_response.content) - 1), \
-                patch.object(main, "upload_to_uploadbay", return_value="https://uploadbay.net/download/abc123"), \
+                patch.object(main, "upload_to_uploadbay", return_value="https://uploadbay.net/uploads/NfXEijADl.mp4"), \
                 patch.object(main, "VIDEO_EMBED_SOURCE", "poners"), \
                 patch.object(
                     main,
@@ -290,7 +307,7 @@ class OversizedClipTests(unittest.TestCase):
         patches = self._patch_common()
         with patches[0], patches[1], patches[2], patches[3], patches[4], \
                 patch.object(main, "DISCORD_MAX_UPLOAD_BYTES", len(self.download_response.content) - 1), \
-                patch.object(main, "upload_to_uploadbay", return_value="https://uploadbay.net/download/abc123"), \
+                patch.object(main, "upload_to_uploadbay", return_value="https://uploadbay.net/uploads/NfXEijADl.mp4"), \
                 patch.object(main, "VIDEO_EMBED_SOURCE", "none"), \
                 patch.object(main, "resolve_video_embed_url") as resolve, \
                 patch.object(main, "post_to_discord", return_value=self.success_response) as post:
@@ -299,7 +316,7 @@ class OversizedClipTests(unittest.TestCase):
         self.assertTrue(result)
         resolve.assert_not_called()
         payload = post.call_args.args[0]
-        self.assertNotIn("uploadbay.net/download", payload.get("content", ""))
+        self.assertNotIn("uploadbay.net/uploads", payload.get("content", ""))
 
     def test_poners_failure_falls_back_to_uploadbay(self):
         patches = self._patch_common()

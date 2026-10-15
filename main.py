@@ -269,8 +269,10 @@ def _direct_video_candidates(share_url, filename=""):
     """Build the direct-file URLs that could hold the archived video.
 
     Discord's media proxy only plays a URL that points straight at a video
-    file, so a share page such as https://uploadbay.net/download/<token> is
-    not playable until the file name is appended to it.
+    file. Uploadbay hands out direct links of the form
+    https://uploadbay.net/uploads/<id>.mp4, so the extension is normally
+    already there; if the response ever drops it, it can be restored from
+    the clip's own file name.
     """
     if not share_url:
         return []
@@ -278,11 +280,10 @@ def _direct_video_candidates(share_url, filename=""):
     if _looks_like_video_url(share_url):
         return [share_url]
 
-    # Uploadbay share links look like https://uploadbay.net/download/<token>.
-    match = re.search(r"/download/[^/]+/?$", urlparse(share_url).path, re.IGNORECASE)
-    if match and filename:
-        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "clip.mp4"
-        return [share_url.rstrip("/") + "/" + safe_name]
+    parsed = urlparse(share_url)
+    extension = os.path.splitext(filename or "")[1].lower()
+    if extension and re.search(r"/uploads/[^/]+$", parsed.path, re.IGNORECASE):
+        return [share_url + extension]
     return []
 
 

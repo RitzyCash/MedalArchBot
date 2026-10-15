@@ -200,8 +200,6 @@ def make_discord_payload(clip_data, medal_url, poners_url=None, uploadbay_url=No
     ]
     if poners_url:
         fields.append({"name": "pone.rs Archive", "value": f"[Open archived clip]({poners_url})", "inline": False})
-    if uploadbay_url:
-        fields.append({"name": "Uploadbay Archive", "value": f"[Open archived clip]({uploadbay_url})", "inline": False})
 
     embed = {
         "title": title,
@@ -211,7 +209,12 @@ def make_discord_payload(clip_data, medal_url, poners_url=None, uploadbay_url=No
     if external_only:
         embed["description"] = "This clip is too large to attach to Discord; use the archive links below."
 
-    return {"embeds": [embed]}
+    payload = {"embeds": [embed]}
+    if uploadbay_url:
+        # Keep this as message content rather than an embed field. Markdown keeps
+        # the link clickable without Discord generating a URL-preview embed.
+        payload["content"] = f"[Uploadbay Archive]({uploadbay_url})"
+    return payload
 
 
 def post_to_discord(payload, video_bytes=None, filename="clip.mp4", content_type="video/mp4"):

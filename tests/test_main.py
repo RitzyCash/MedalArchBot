@@ -105,6 +105,61 @@ class PonersTests(unittest.TestCase):
         self.assertIsNone(main.upload_to_poners(b"video bytes"))
 
 
+class VideoEmbedTests(unittest.TestCase):
+    def test_direct_url_with_video_extension_is_used_as_is(self):
+        self.assertEqual(
+            main._direct_video_candidates("https://u.pone.rs/abc123.mp4", "clip.mp4"),
+            ["https://u.pone.rs/abc123.mp4"],
+        )
+
+    def test_uploadbay_share_link_gets_the_file_name_appended(self):
+        self.assertEqual(
+            main._direct_video_candidates(
+                "https://uploadbay.net/download/abc123",
+                "clip.mp4",
+            ),
+            ["https://uploadbay.net/download/abc123/clip.mp4"],
+        )
+
+    def test_unusable_share_link_has_no_candidates(self):
+        self.assertEqual(
+            main._direct_video_candidates("https://uploadbay.net/file/abc123", "clip.mp4"),
+            [],
+        )
+
+    @patch("main.requests.get")
+    def test_probe_accepts_a_video_content_type(self, get):
+        get.return_value = SimpleNamespace(
+            status_code=206,
+            headers={"Content-Type": "video/mp4"},
+            close=lambda: None,
+        )
+
+        self.assertTrue(main._probe_video_url("https://uploadbay.net/download/abc123/clip.mp4"))
+
+    @patch("main.requests.get")
+    def test_probe_rejects_an_html_landing_page(self, get):
+        get.return_value = SimpleNamespace(
+            status_code=200,
+            headers={"Content-Type": "text/html; charset=UTF-8"},
+            close=lambda: None,
+        )
+
+        self.assertFalse(main._probe_video_url("https://uploadbay.net/download/abc123"))
+
+    @patch("main._probe_video_url", return_value=True)
+    def test_resolve_returns_the_first_playable_candidate(self, probe):
+        result = main.resolve_video_embed_url("https://uploadbay.net/download/abc123", "clip.mp4")
+        self.assertEqual(result, "https://uploadbay.net/download/abc123/clip.mp4")
+        probe.assert_called_once_with("https://uploadbay.net/download/abc123/clip.mp4")
+
+    @patch("main._probe_video_url", return_value=False)
+    def test_resolve_returns_none_when_nothing_is_playable(self, probe):
+        self.assertIsNone(
+            main.resolve_video_embed_url("https://uploadbay.net/download/abc123", "clip.mp4")
+        )
+
+
 class OversizedClipTests(unittest.TestCase):
     def setUp(self):
         self.clip_url = "https://medal.tv/clips/test-clip"
@@ -136,6 +191,7 @@ class OversizedClipTests(unittest.TestCase):
         with patches[0], patches[1], patches[2], patches[3], patches[4] as save_processed, \
                 patch.object(main, "DISCORD_MAX_UPLOAD_BYTES", len(self.download_response.content) - 1), \
                 patch.object(main, "upload_to_uploadbay", return_value="https://uploadbay.net/clip") as uploadbay, \
+                patch.object(main, "resolve_video_embed_url", return_value=None), \
                 patch.object(main, "post_to_discord", return_value=self.success_response) as post:
             result = asyncio.run(main.process_medal_url(self.clip_url))
 
@@ -152,6 +208,98 @@ class OversizedClipTests(unittest.TestCase):
         self.assertNotIn("https://uploadbay.net/clip", payload.get("content", ""))
         self.assertNotIn("https://pone.rs/clip", payload.get("content", ""))
         save_processed.assert_called_once_with(self.clip_url)
+
+    def test_oversized_clip_embeds_the_uploadbay_video_in_the_message_body(self):
+        """Discord only renders a player for a bare URL in the message body."""
+        patches = self._patch_common()
+        with patches[0], patches[1], patches[2], patches[3], patches[4] as save_processed, \
+                patch.object(main, "DISCORD_MAX_UPLOAD_BYTES", len(self.download_response.content) - 1), \
+                patch.object(main, "upload_to_uploadbay", return_value="https://uploadbay.net/download/abc123"), \
+                patch.object(
+                    main,
+                    "resolve_video_embed_url",
+                    return_value="https://uploadbay.net/download/abc123/clip.mp4",
+                ) as resolve, \
+                patch.object(main, "post_to_discord", return_value=self.success_response) as post:
+            result = asyncio.run(main.process_medal_url(self.clip_url))
+
+        self.assertTrue(result)
+        # The Uploadbay copy is the source of the player by default.
+        resolve.assert_called_once_with("https://uploadbay.net/download/abc123", "clip.mp4")
+        payload = post.call_args.args[0]
+        self.assertIn("https://uploadbay.net/download/abc123/clip.mp4", payload["content"])
+        # The link stays in the embed as well, as a clickable field.
+        embed = payload["embeds"][0]
+        self.assertIn("Uploadbay Archive", [field["name"] for field in embed["fields"]])
+        save_processed.assert_called_once_with(self.clip_url)
+
+    def test_discord_size_rejection_embeds_the_video_in_the_link_only_retry(self):
+        too_large_response = SimpleNamespace(
+            status_code=400,
+            text='{"code":40005,"message":"Request entity too large"}',
+            json=lambda: {"code": 40005, "message": "Request entity too large"},
+        )
+        patches = self._patch_common()
+        with patches[0], patches[1], patches[2], patches[3], patches[4] as save_processed, \
+                patch.object(main, "DISCORD_MAX_UPLOAD_BYTES", len(self.download_response.content)), \
+                patch.object(
+                    main,
+                    "upload_to_uploadbay",
+                    return_value="https://uploadbay.net/download/abc123",
+                ) as uploadbay, \
+                patch.object(
+                    main,
+                    "resolve_video_embed_url",
+                    return_value="https://uploadbay.net/download/abc123/clip.mp4",
+                ), \
+                patch.object(
+                    main,
+                    "post_to_discord",
+                    side_effect=[too_large_response, self.success_response],
+                ) as post:
+            result = asyncio.run(main.process_medal_url(self.clip_url))
+
+        self.assertTrue(result)
+        # Both archives are uploaded before the link-only retry is posted.
+        uploadbay.assert_called_once()
+        self.assertEqual(post.call_count, 2)
+        retry_payload = post.call_args_list[1].args[0]
+        self.assertIn("https://uploadbay.net/download/abc123/clip.mp4", retry_payload["content"])
+        save_processed.assert_called_once_with(self.clip_url)
+
+    def test_video_embed_source_can_switch_to_poners(self):
+        patches = self._patch_common()
+        with patches[0], patches[1], patches[2], patches[3], patches[4], \
+                patch.object(main, "DISCORD_MAX_UPLOAD_BYTES", len(self.download_response.content) - 1), \
+                patch.object(main, "upload_to_uploadbay", return_value="https://uploadbay.net/download/abc123"), \
+                patch.object(main, "VIDEO_EMBED_SOURCE", "poners"), \
+                patch.object(
+                    main,
+                    "resolve_video_embed_url",
+                    return_value="https://u.pone.rs/abc123.mp4",
+                ) as resolve, \
+                patch.object(main, "post_to_discord", return_value=self.success_response) as post:
+            result = asyncio.run(main.process_medal_url(self.clip_url))
+
+        self.assertTrue(result)
+        resolve.assert_called_once_with("https://pone.rs/clip", "clip.mp4")
+        payload = post.call_args.args[0]
+        self.assertIn("https://u.pone.rs/abc123.mp4", payload["content"])
+
+    def test_video_embed_source_none_posts_links_only(self):
+        patches = self._patch_common()
+        with patches[0], patches[1], patches[2], patches[3], patches[4], \
+                patch.object(main, "DISCORD_MAX_UPLOAD_BYTES", len(self.download_response.content) - 1), \
+                patch.object(main, "upload_to_uploadbay", return_value="https://uploadbay.net/download/abc123"), \
+                patch.object(main, "VIDEO_EMBED_SOURCE", "none"), \
+                patch.object(main, "resolve_video_embed_url") as resolve, \
+                patch.object(main, "post_to_discord", return_value=self.success_response) as post:
+            result = asyncio.run(main.process_medal_url(self.clip_url))
+
+        self.assertTrue(result)
+        resolve.assert_not_called()
+        payload = post.call_args.args[0]
+        self.assertNotIn("uploadbay.net/download", payload.get("content", ""))
 
     def test_poners_failure_falls_back_to_uploadbay(self):
         patches = self._patch_common()

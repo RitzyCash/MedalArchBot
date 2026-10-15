@@ -10,12 +10,17 @@ Install the dependencies in `requirements.txt`, then set these environment varia
 - `DISCORD_WEBHOOK_URL` — webhook used to post the archive embed.
 - `DISCORD_TARGET_CHANNEL_ID` — channel to watch (defaults to the ID currently configured by the project).
 - `DISCORD_MAX_UPLOAD_BYTES` — maximum size to attach directly to Discord. Defaults to 20 MiB, Discord's current default for bots and webhooks; the effective limit can vary by context, so set this to the actual webhook limit if it differs. Set it to `0` to always post external archive links instead of attaching files.
+- `DISCORD_VIDEO_EMBED_SOURCE` — which archive copy plays in the message when a clip is too large to attach. `uploadbay` (default) plays the Uploadbay copy, `poners` plays the pone.rs copy, and `none` posts plain links with no player.
 
-For clips over the configured limit, the bot skips the Discord attachment, uploads the clip to both pone.rs and Uploadbay, and posts the available archive links. Every archive link is rendered as a field inside the Discord embed ("pone.rs Archive" and "Uploadbay Archive"), so nothing is left stranded in the message body. The message body carries a short plain-text note without any URL, which avoids Discord rendering a link-preview card underneath the embed.
+For clips over the configured limit, the bot skips the Discord attachment, uploads the clip to both pone.rs and Uploadbay, and posts the available archive links. Every archive link is rendered as a field inside the Discord embed ("pone.rs Archive" and "Uploadbay Archive"), so nothing is left stranded in the message body.
+
+When a clip is not attached to Discord, the bot also puts a **playable video** in the message: it resolves the archive share link to a direct file URL and posts that bare URL in the message body, which is what makes Discord render its own video player. Discord never unfurls a link that sits inside an embed field, so the player has to come from the message body; the archive links stay in the embed as well, as clickable fields. The direct URL is verified before use — the bot makes a ranged request and checks that the response is a `video/*` content type, because a share page would only produce a generic link preview. If nothing playable is found, the bot posts the archive links on their own.
+
+Note that UploadBay's terms of use forbid using it "as a source for videos that are streamed on sites other than UploadBay.net directly", which a Discord player arguably is. Set `DISCORD_VIDEO_EMBED_SOURCE=poners` to stream the pone.rs copy instead; pone.rs serves its files from `u.pone.rs`-style direct links and does not restrict hotlinking.
 
 If the pone.rs upload fails, the bot falls back to Uploadbay so the clip is never posted without an archive link, and the embed gets an "Archive Notice" field explaining that only the Uploadbay copy was stored. pone.rs reports failures with an HTTP 200 and a `success: false` body, so the bot checks that flag and logs the service's error description rather than treating the response as a successful upload.
 
-If Discord rejects an attachment below the configured limit with a recognized file-size error, the bot retries with a link-only post using the archive links it already collected, without re-uploading to Uploadbay. A clip is marked processed only after Discord accepts the archive post.
+If Discord rejects an attachment below the configured limit with a recognized file-size error, the bot uploads the missing Uploadbay copy, then retries with a link-only post that includes the video player and the archive links it already collected. A clip is marked processed only after Discord accepts the archive post.
 
 pone.rs is sent as a multipart request to `https://pone.rs/upload` using the `files[]` field. The bot extracts the archive URL from a JSON, plain-text, or redirect response and only accepts URLs hosted on pone.rs.
 

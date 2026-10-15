@@ -30,6 +30,16 @@ UPLOADBAY_ROOT_URL = "https://uploadbay.net/"
 UPLOAD_TIMEOUT = (10, 300)
 DOWNLOAD_TIMEOUT = (10, 180)
 
+# Which archive copy plays in the message when a clip is too large to attach to
+# Discord. Discord only renders its own video player for a direct file link
+# placed in the message body, so the bot resolves one of these share links to a
+# playable URL. "uploadbay" (default) plays the Uploadbay copy, "poners" plays
+# the pone.rs copy, and "none" posts plain links with no player.
+VIDEO_EMBED_SOURCE = os.getenv("DISCORD_VIDEO_EMBED_SOURCE", "uploadbay").strip().lower()
+VIDEO_EMBED_INTRO = "📦 Too large to attach to Discord — playing the archived copy:"
+VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov", ".m4v")
+VIDEO_PROBE_TIMEOUT = (10, 30)
+
 # --- DATABASE HELPERS ---
 def load_processed_clips():
     if not os.path.exists(DB_FILE):
@@ -250,6 +260,73 @@ def upload_to_uploadbay(video_bytes, filename="clip.mp4", content_type="video/mp
     return None
 
 
+# --- VIDEO EMBED (DISCORD NATIVE PLAYER) ---
+def _looks_like_video_url(url):
+    return urlparse(url).path.lower().endswith(VIDEO_EXTENSIONS)
+
+
+def _direct_video_candidates(share_url, filename=""):
+    """Build the direct-file URLs that could hold the archived video.
+
+    Discord's media proxy only plays a URL that points straight at a video
+    file, so a share page such as https://uploadbay.net/download/<token> is
+    not playable until the file name is appended to it.
+    """
+    if not share_url:
+        return []
+
+    if _looks_like_video_url(share_url):
+        return [share_url]
+
+    # Uploadbay share links look like https://uploadbay.net/download/<token>.
+    match = re.search(r"/download/[^/]+/?$", urlparse(share_url).path, re.IGNORECASE)
+    if match and filename:
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "clip.mp4"
+        return [share_url.rstrip("/") + "/" + safe_name]
+    return []
+
+
+def _probe_video_url(url):
+    """Check that a URL really serves a video, so Discord can play it."""
+    try:
+        res = requests.get(
+            url,
+            headers={"Range": "bytes=0-0", "Accept": "video/*"},
+            timeout=VIDEO_PROBE_TIMEOUT,
+            stream=True,
+        )
+    except requests.RequestException as e:
+        print(f"[WARNING] Video embed probe failed for {url}: {e}")
+        return False
+
+    try:
+        headers = getattr(res, "headers", None) or {}
+        content_type = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        status_code = getattr(res, "status_code", 0)
+        playable = status_code in (200, 206) and content_type.startswith("video/")
+        if not playable:
+            print(
+                f"[WARNING] {url} did not serve a video "
+                f"(status {status_code}, type {content_type or 'unknown'})."
+            )
+        return playable
+    except Exception as e:
+        print(f"[WARNING] Video embed probe failed for {url}: {e}")
+        return False
+    finally:
+        close = getattr(res, "close", None)
+        if callable(close):
+            close()
+
+
+def resolve_video_embed_url(share_url, filename=""):
+    """Return a direct, playable video URL for a share link, or None."""
+    for candidate in _direct_video_candidates(share_url, filename):
+        if _probe_video_url(candidate):
+            return candidate
+    return None
+
+
 # --- DISCORD WEBHOOK HELPERS ---
 def make_discord_payload(
     clip_data,
@@ -258,6 +335,7 @@ def make_discord_payload(
     uploadbay_url=None,
     external_only=False,
     archive_notes=None,
+    video_url=None,
 ):
     title = str(clip_data.get("title") or "Untitled Clip")[:256]
     creator = str(clip_data.get("creator") or "Unknown User")[:1024]
@@ -285,7 +363,12 @@ def make_discord_payload(
         embed["description"] = "This clip is too large to attach to Discord; open the archive links in this embed."
 
     payload = {"embeds": [embed]}
-    if uploadbay_url or external_only:
+    if video_url:
+        # Discord only turns a link into its own video player when the bare URL
+        # sits in the message body; links inside embed fields are never
+        # unfurled, so the player needs the raw URL here.
+        payload["content"] = f"{VIDEO_EMBED_INTRO}\n{video_url}"
+    elif uploadbay_url or external_only:
         # Plain text only: the actual links live in the embed, so repeating them
         # here would duplicate them and trigger a URL preview.
         payload["content"] = "📦 External archive copies — open the links in the embed below."
@@ -443,6 +526,35 @@ async def process_medal_url(medal_url):
             print("[ERROR] No external archive upload succeeded; leaving the clip unprocessed for retry.")
             return False
 
+    # Resolved lazily: only a clip that is not attached to Discord gets a video
+    # player, and the source is probed at most once per clip.
+    video_embed_url = None
+    video_embed_resolved = False
+
+    def resolve_video_embed():
+        nonlocal video_embed_url, video_embed_resolved
+        if video_embed_resolved:
+            return video_embed_url
+        video_embed_resolved = True
+
+        source = VIDEO_EMBED_SOURCE
+        if source not in ("uploadbay", "poners"):
+            if source not in ("none", ""):
+                print(f"[WARNING] Unknown DISCORD_VIDEO_EMBED_SOURCE '{source}'; posting links only.")
+            return None
+
+        share_url = uploadbay_url if source == "uploadbay" else poners_url
+        if not share_url:
+            print(f"[WARNING] No {source} archive link is available for the video player.")
+            return None
+
+        video_embed_url = resolve_video_embed_url(share_url, filename)
+        if video_embed_url:
+            print(f"[SUCCESS] Video player URL: {video_embed_url}")
+        else:
+            print("[WARNING] No playable direct video URL was found; posting archive links only.")
+        return video_embed_url
+
     payload = make_discord_payload(
         clip_data,
         medal_url,
@@ -450,6 +562,7 @@ async def process_medal_url(medal_url):
         uploadbay_url=uploadbay_url,
         external_only=exceeds_configured_limit,
         archive_notes=archive_notes,
+        video_url=resolve_video_embed() if exceeds_configured_limit else None,
     )
     post_res = post_to_discord(
         payload,
@@ -468,6 +581,7 @@ async def process_medal_url(medal_url):
     if not exceeds_configured_limit and is_discord_upload_too_large(post_res):
         print("[INFO] Discord rejected the attachment as too large; retrying with archive links only.")
         if not uploadbay_url:
+            print("[INFO] Uploading an archive copy to Uploadbay for the link-only post...")
             uploadbay_url = upload_to_uploadbay(video_bytes, filename, content_type)
         if not poners_url and not uploadbay_url:
             print("[ERROR] No external archive upload succeeded; leaving the clip unprocessed for retry.")
@@ -480,6 +594,7 @@ async def process_medal_url(medal_url):
             uploadbay_url=uploadbay_url,
             external_only=True,
             archive_notes=archive_notes,
+            video_url=resolve_video_embed(),
         )
         link_post_res = post_to_discord(link_payload)
         if discord_post_succeeded(link_post_res):

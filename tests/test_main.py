@@ -1,4 +1,5 @@
 import asyncio
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -226,8 +227,8 @@ class OversizedClipTests(unittest.TestCase):
         self.assertNotIn("https://pone.rs/clip", payload.get("content", ""))
         save_processed.assert_called_once_with(self.clip_url)
 
-    def test_oversized_clip_embeds_the_uploadbay_video_in_the_message_body(self):
-        """Discord only renders a player for a bare URL in the message body."""
+    def test_oversized_clip_posts_the_video_as_a_separate_message(self):
+        """Discord renders no player for a message that already has an embed."""
         patches = self._patch_common()
         with patches[0], patches[1], patches[2], patches[3], patches[4] as save_processed, \
                 patch.object(main, "DISCORD_MAX_UPLOAD_BYTES", len(self.download_response.content) - 1), \
@@ -237,20 +238,29 @@ class OversizedClipTests(unittest.TestCase):
                     "resolve_video_embed_url",
                     return_value="https://uploadbay.net/uploads/NfXEijADl.mp4",
                 ) as resolve, \
-                patch.object(main, "post_to_discord", return_value=self.success_response) as post:
+                patch.object(main, "post_to_discord", return_value=self.success_response) as post, \
+                patch.object(
+                    main,
+                    "post_video_to_discord",
+                    return_value=self.success_response,
+                ) as video_post:
             result = asyncio.run(main.process_medal_url(self.clip_url))
 
         self.assertTrue(result)
         # The Uploadbay copy is the source of the player by default.
         resolve.assert_called_once_with("https://uploadbay.net/uploads/NfXEijADl.mp4", "clip.mp4")
+        # The video is posted on its own, with the bare URL as the whole message.
+        video_post.assert_called_once_with("https://uploadbay.net/uploads/NfXEijADl.mp4")
+        # The embed message must not carry a URL in its content, or Discord
+        # would unfurl it into a competing preview instead of leaving it clean.
         payload = post.call_args.args[0]
-        self.assertIn("https://uploadbay.net/uploads/NfXEijADl.mp4", payload["content"])
-        # The link stays in the embed as well, as a clickable field.
+        self.assertNotIn("uploadbay.net/uploads", payload.get("content", ""))
+        # The link stays in the embed as a clickable field.
         embed = payload["embeds"][0]
         self.assertIn("Uploadbay Archive", [field["name"] for field in embed["fields"]])
         save_processed.assert_called_once_with(self.clip_url)
 
-    def test_discord_size_rejection_embeds_the_video_in_the_link_only_retry(self):
+    def test_discord_size_rejection_posts_the_video_in_a_separate_message(self):
         too_large_response = SimpleNamespace(
             status_code=400,
             text='{"code":40005,"message":"Request entity too large"}',
@@ -273,7 +283,12 @@ class OversizedClipTests(unittest.TestCase):
                     main,
                     "post_to_discord",
                     side_effect=[too_large_response, self.success_response],
-                ) as post:
+                ) as post, \
+                patch.object(
+                    main,
+                    "post_video_to_discord",
+                    return_value=self.success_response,
+                ) as video_post:
             result = asyncio.run(main.process_medal_url(self.clip_url))
 
         self.assertTrue(result)
@@ -281,7 +296,9 @@ class OversizedClipTests(unittest.TestCase):
         uploadbay.assert_called_once()
         self.assertEqual(post.call_count, 2)
         retry_payload = post.call_args_list[1].args[0]
-        self.assertIn("https://uploadbay.net/uploads/NfXEijADl.mp4", retry_payload["content"])
+        self.assertNotIn("uploadbay.net/uploads", retry_payload.get("content", ""))
+        # The player is a third, separate message.
+        video_post.assert_called_once_with("https://uploadbay.net/uploads/NfXEijADl.mp4")
         save_processed.assert_called_once_with(self.clip_url)
 
     def test_video_embed_source_can_switch_to_poners(self):
@@ -295,13 +312,17 @@ class OversizedClipTests(unittest.TestCase):
                     "resolve_video_embed_url",
                     return_value="https://u.pone.rs/abc123.mp4",
                 ) as resolve, \
-                patch.object(main, "post_to_discord", return_value=self.success_response) as post:
+                patch.object(main, "post_to_discord", return_value=self.success_response), \
+                patch.object(
+                    main,
+                    "post_video_to_discord",
+                    return_value=self.success_response,
+                ) as video_post:
             result = asyncio.run(main.process_medal_url(self.clip_url))
 
         self.assertTrue(result)
         resolve.assert_called_once_with("https://pone.rs/clip", "clip.mp4")
-        payload = post.call_args.args[0]
-        self.assertIn("https://u.pone.rs/abc123.mp4", payload["content"])
+        video_post.assert_called_once_with("https://u.pone.rs/abc123.mp4")
 
     def test_video_embed_source_none_posts_links_only(self):
         patches = self._patch_common()
@@ -310,11 +331,13 @@ class OversizedClipTests(unittest.TestCase):
                 patch.object(main, "upload_to_uploadbay", return_value="https://uploadbay.net/uploads/NfXEijADl.mp4"), \
                 patch.object(main, "VIDEO_EMBED_SOURCE", "none"), \
                 patch.object(main, "resolve_video_embed_url") as resolve, \
-                patch.object(main, "post_to_discord", return_value=self.success_response) as post:
+                patch.object(main, "post_to_discord", return_value=self.success_response) as post, \
+                patch.object(main, "post_video_to_discord") as video_post:
             result = asyncio.run(main.process_medal_url(self.clip_url))
 
         self.assertTrue(result)
         resolve.assert_not_called()
+        video_post.assert_not_called()
         payload = post.call_args.args[0]
         self.assertNotIn("uploadbay.net/uploads", payload.get("content", ""))
 

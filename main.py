@@ -36,7 +36,7 @@ DOWNLOAD_TIMEOUT = (10, 180)
 # playable URL. "uploadbay" (default) plays the Uploadbay copy, "poners" plays
 # the pone.rs copy, and "none" posts plain links with no player.
 VIDEO_EMBED_SOURCE = os.getenv("DISCORD_VIDEO_EMBED_SOURCE", "uploadbay").strip().lower()
-VIDEO_EMBED_INTRO = "📦 Too large to attach to Discord — playing the archived copy:"
+VIDEO_EMBED_INTRO = "📦 Too large to attach to Discord — the clip is archived externally and the video is posted below."
 VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov", ".m4v")
 VIDEO_PROBE_TIMEOUT = (10, 30)
 
@@ -336,7 +336,6 @@ def make_discord_payload(
     uploadbay_url=None,
     external_only=False,
     archive_notes=None,
-    video_url=None,
 ):
     title = str(clip_data.get("title") or "Untitled Clip")[:256]
     creator = str(clip_data.get("creator") or "Unknown User")[:1024]
@@ -364,16 +363,30 @@ def make_discord_payload(
         embed["description"] = "This clip is too large to attach to Discord; open the archive links in this embed."
 
     payload = {"embeds": [embed]}
-    if video_url:
-        # Discord only turns a link into its own video player when the bare URL
-        # sits in the message body; links inside embed fields are never
-        # unfurled, so the player needs the raw URL here.
-        payload["content"] = f"{VIDEO_EMBED_INTRO}\n{video_url}"
-    elif uploadbay_url or external_only:
-        # Plain text only: the actual links live in the embed, so repeating them
-        # here would duplicate them and trigger a URL preview.
-        payload["content"] = "📦 External archive copies — open the links in the embed below."
+    if uploadbay_url or external_only:
+        # Plain text only, and deliberately no URL: Discord does not render its
+        # own media embed for a message that already carries an embed, so the
+        # video player is posted as a separate message (see post_video_to_discord).
+        payload["content"] = VIDEO_EMBED_INTRO
     return payload
+
+
+def post_video_to_discord(video_url):
+    """Post the archived clip on its own message so Discord plays it.
+
+    Discord only renders its own media embed for a message that contains
+    nothing but the link. A message that already carries an embed gets the
+    embed only, so the player has to be posted separately.
+    """
+    if not WEBHOOK_URL:
+        print("[ERROR] DISCORD_WEBHOOK_URL is not configured.")
+        return None
+
+    try:
+        return requests.post(WEBHOOK_URL, json={"content": video_url}, timeout=DOWNLOAD_TIMEOUT)
+    except requests.RequestException as e:
+        print(f"[ERROR] Discord video post failed: {e}")
+        return None
 
 
 def post_to_discord(payload, video_bytes=None, filename="clip.mp4", content_type="video/mp4"):
@@ -556,6 +569,25 @@ async def process_medal_url(medal_url):
             print("[WARNING] No playable direct video URL was found; posting archive links only.")
         return video_embed_url
 
+    def post_video_message(video_url):
+        """Post the clip on its own message so Discord renders a video player.
+
+        This is a separate webhook call on purpose: Discord does not render
+        its media embed for a message that already carries an embed.
+        """
+        if not video_url:
+            return
+        print("[INFO] Posting the clip as a separate message so Discord plays it...")
+        res = post_video_to_discord(video_url)
+        if discord_post_succeeded(res):
+            print("[SUCCESS] Posted the video message to Discord.")
+        else:
+            status = getattr(res, "status_code", None)
+            print(
+                f"[WARNING] The video message could not be posted (status {status}); "
+                "the archive links are still in the embed above."
+            )
+
     payload = make_discord_payload(
         clip_data,
         medal_url,
@@ -563,7 +595,6 @@ async def process_medal_url(medal_url):
         uploadbay_url=uploadbay_url,
         external_only=exceeds_configured_limit,
         archive_notes=archive_notes,
-        video_url=resolve_video_embed() if exceeds_configured_limit else None,
     )
     post_res = post_to_discord(
         payload,
@@ -573,6 +604,8 @@ async def process_medal_url(medal_url):
     )
 
     if discord_post_succeeded(post_res):
+        if exceeds_configured_limit:
+            post_video_message(resolve_video_embed())
         print("[SUCCESS] Posted clip archive to Discord successfully!")
         save_processed_clip(medal_url)
         return True
@@ -595,10 +628,10 @@ async def process_medal_url(medal_url):
             uploadbay_url=uploadbay_url,
             external_only=True,
             archive_notes=archive_notes,
-            video_url=resolve_video_embed(),
         )
         link_post_res = post_to_discord(link_payload)
         if discord_post_succeeded(link_post_res):
+            post_video_message(resolve_video_embed())
             print("[SUCCESS] Posted link-only archive to Discord successfully!")
             save_processed_clip(medal_url)
             return True

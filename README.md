@@ -14,13 +14,13 @@ Install the dependencies in `requirements.txt`, then set these environment varia
 
 For clips over the configured limit, the bot skips the Discord attachment, uploads the clip to both pone.rs and Uploadbay, and posts the available archive links. Every archive link is rendered as a field inside the Discord embed ("pone.rs Archive" and "Uploadbay Archive"), so nothing is left stranded in the message body.
 
-When a clip is not attached to Discord, the bot posts **two** messages: the archive embed first, then the clip itself on its own message. The second message contains nothing but the bare video URL, which is what makes Discord render its own video player.
+When a clip is not attached to Discord, the bot posts **two** messages: the clip first, then the archive embed below it. The clip message contains nothing but the bare video URL, which is what makes Discord render its own video player.
 
-The split is required by Discord: it does not render its media embed for a message that already carries an embed, and it never unfurls a link that sits inside an embed field. Putting the URL in the same message as the embed therefore produces the embed only, with no player. The order (embed, then video) matches the small-clip case, where the embed is followed by the attached file.
+The split is required by Discord: it does not render its media embed for a message that already carries an embed, and it never unfurls a link that sits inside an embed field. Putting the URL in the same message as the embed therefore produces the embed only, with no player.
 
 Uploadbay hands out direct file links such as `https://uploadbay.net/uploads/NfXEijADl.mp4`, so the share link is already the file itself. The URL is verified before use — the bot makes a ranged request and checks that the response is a `video/*` content type, because a landing page would only produce a generic link preview. If nothing playable is found, the bot posts the archive embed on its own.
 
-If the video message cannot be posted, the bot logs a warning and still treats the clip as processed, because the archive links in the embed are already live.
+If the video message cannot be posted, the bot logs a warning and still treats the clip as processed, because the archive links in the embed are still posted.
 
 Note that UploadBay's terms of use forbid using it "as a source for videos that are streamed on sites other than UploadBay.net directly", which a Discord player arguably is. Set `DISCORD_VIDEO_EMBED_SOURCE=poners` to stream the pone.rs copy instead; pone.rs serves its files from `u.pone.rs`-style direct links and does not restrict hotlinking.
 

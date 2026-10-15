@@ -244,6 +244,9 @@ class OversizedClipTests(unittest.TestCase):
                     "post_video_to_discord",
                     return_value=self.success_response,
                 ) as video_post:
+            order = []
+            post.side_effect = lambda *a, **k: (order.append("embed"), self.success_response)[1]
+            video_post.side_effect = lambda *a, **k: (order.append("video"), self.success_response)[1]
             result = asyncio.run(main.process_medal_url(self.clip_url))
 
         self.assertTrue(result)
@@ -251,6 +254,8 @@ class OversizedClipTests(unittest.TestCase):
         resolve.assert_called_once_with("https://uploadbay.net/uploads/NfXEijADl.mp4", "clip.mp4")
         # The video is posted on its own, with the bare URL as the whole message.
         video_post.assert_called_once_with("https://uploadbay.net/uploads/NfXEijADl.mp4")
+        # The player comes first, so the clip plays above the archive embed.
+        self.assertEqual(order, ["video", "embed"])
         # The embed message must not carry a URL in its content, or Discord
         # would unfurl it into a competing preview instead of leaving it clean.
         payload = post.call_args.args[0]
@@ -282,13 +287,21 @@ class OversizedClipTests(unittest.TestCase):
                 patch.object(
                     main,
                     "post_to_discord",
-                    side_effect=[too_large_response, self.success_response],
                 ) as post, \
                 patch.object(
                     main,
                     "post_video_to_discord",
                     return_value=self.success_response,
                 ) as video_post:
+            order = []
+            responses = [too_large_response, self.success_response]
+
+            def post_side_effect(*a, **k):
+                order.append("embed")
+                return responses.pop(0)
+
+            post.side_effect = post_side_effect
+            video_post.side_effect = lambda *a, **k: (order.append("video"), self.success_response)[1]
             result = asyncio.run(main.process_medal_url(self.clip_url))
 
         self.assertTrue(result)
@@ -297,8 +310,11 @@ class OversizedClipTests(unittest.TestCase):
         self.assertEqual(post.call_count, 2)
         retry_payload = post.call_args_list[1].args[0]
         self.assertNotIn("uploadbay.net/uploads", retry_payload.get("content", ""))
-        # The player is a third, separate message.
+        # The player is a third, separate message, sent before the embed.
         video_post.assert_called_once_with("https://uploadbay.net/uploads/NfXEijADl.mp4")
+        # The first entry is the rejected attachment attempt; the retry posts
+        # the video first and the link-only embed after it.
+        self.assertEqual(order, ["embed", "video", "embed"])
         save_processed.assert_called_once_with(self.clip_url)
 
     def test_video_embed_source_can_switch_to_poners(self):

@@ -36,7 +36,7 @@ DOWNLOAD_TIMEOUT = (10, 180)
 # playable URL. "uploadbay" (default) plays the Uploadbay copy, "poners" plays
 # the pone.rs copy, and "none" posts plain links with no player.
 VIDEO_EMBED_SOURCE = os.getenv("DISCORD_VIDEO_EMBED_SOURCE", "uploadbay").strip().lower()
-VIDEO_EMBED_INTRO = "📦 Too large to attach to Discord — the clip is archived externally and the video is posted below."
+VIDEO_EMBED_INTRO = "📦 Too large to attach to Discord — the clip is archived externally and plays from the message above."
 VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov", ".m4v")
 VIDEO_PROBE_TIMEOUT = (10, 30)
 
@@ -573,7 +573,8 @@ async def process_medal_url(medal_url):
         """Post the clip on its own message so Discord renders a video player.
 
         This is a separate webhook call on purpose: Discord does not render
-        its media embed for a message that already carries an embed.
+        its media embed for a message that already carries an embed. It is
+        sent before the archive embed, so the clip plays above the details.
         """
         if not video_url:
             return
@@ -585,7 +586,7 @@ async def process_medal_url(medal_url):
             status = getattr(res, "status_code", None)
             print(
                 f"[WARNING] The video message could not be posted (status {status}); "
-                "the archive links are still in the embed above."
+                "the archive links in the embed below are unaffected."
             )
 
     payload = make_discord_payload(
@@ -596,6 +597,9 @@ async def process_medal_url(medal_url):
         external_only=exceeds_configured_limit,
         archive_notes=archive_notes,
     )
+    if exceeds_configured_limit:
+        # The player goes out first so the clip plays above the archive embed.
+        post_video_message(resolve_video_embed())
     post_res = post_to_discord(
         payload,
         video_bytes=None if exceeds_configured_limit else video_bytes,
@@ -604,8 +608,6 @@ async def process_medal_url(medal_url):
     )
 
     if discord_post_succeeded(post_res):
-        if exceeds_configured_limit:
-            post_video_message(resolve_video_embed())
         print("[SUCCESS] Posted clip archive to Discord successfully!")
         save_processed_clip(medal_url)
         return True
@@ -629,9 +631,10 @@ async def process_medal_url(medal_url):
             external_only=True,
             archive_notes=archive_notes,
         )
+        # The player goes out first so the clip plays above the archive embed.
+        post_video_message(resolve_video_embed())
         link_post_res = post_to_discord(link_payload)
         if discord_post_succeeded(link_post_res):
-            post_video_message(resolve_video_embed())
             print("[SUCCESS] Posted link-only archive to Discord successfully!")
             save_processed_clip(medal_url)
             return True

@@ -36,7 +36,7 @@ DOWNLOAD_TIMEOUT = (10, 180)
 # playable URL. "uploadbay" (default) plays the Uploadbay copy, "poners" plays
 # the pone.rs copy, and "none" posts plain links with no player.
 VIDEO_EMBED_SOURCE = os.getenv("DISCORD_VIDEO_EMBED_SOURCE", "uploadbay").strip().lower()
-VIDEO_EMBED_INTRO = "📦 Too large to attach to Discord — the clip is archived externally and plays from the message above."
+VIDEO_EMBED_INTRO = "Too large to attach to Discord | The clip is archived externally and plays from the message above."
 VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov", ".m4v")
 VIDEO_PROBE_TIMEOUT = (10, 30)
 
@@ -360,7 +360,7 @@ def make_discord_payload(
         "fields": fields,
     }
     if external_only:
-        embed["description"] = "This clip is too large to attach to Discord; open the archive links in this embed."
+        embed["description"] = "This clip is too large to attach to Discord. It was uploaded outside of Discord."
 
     payload = {"embeds": [embed]}
     if uploadbay_url or external_only:
@@ -518,7 +518,7 @@ async def process_medal_url(medal_url):
         print(f"[SUCCESS] pone.rs Backup URL: {poners_url}")
     else:
         print("[WARNING] pone.rs archive failed; falling back to Uploadbay for this clip.")
-        archive_notes.append("The pone.rs archive failed for this clip; only the Uploadbay copy was stored.")
+        archive_notes.append("pone.rs failed to upload, only UploadBay worked. Tell Swift about this!")
 
     exceeds_configured_limit = len(video_bytes) > DISCORD_MAX_UPLOAD_BYTES
     uploadbay_url = None

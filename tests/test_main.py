@@ -80,9 +80,11 @@ class OversizedClipTests(unittest.TestCase):
         uploadbay.assert_called_once()
         post.assert_called_once()
         self.assertIsNone(post.call_args.kwargs["video_bytes"])
-        embed = post.call_args.args[0]["embeds"][0]
+        payload = post.call_args.args[0]
+        embed = payload["embeds"][0]
         self.assertIn("pone.rs Archive", [field["name"] for field in embed["fields"]])
-        self.assertIn("Uploadbay Archive", [field["name"] for field in embed["fields"]])
+        self.assertNotIn("Uploadbay Archive", [field["name"] for field in embed["fields"]])
+        self.assertEqual(payload["content"], "[Uploadbay Archive](https://uploadbay.net/clip)")
         save_processed.assert_called_once_with(self.clip_url)
 
     def test_discord_size_rejection_retries_as_link_only_and_marks_archived(self):

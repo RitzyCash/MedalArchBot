@@ -42,6 +42,69 @@ class UploadbayTests(unittest.TestCase):
         )
 
 
+class PonersTests(unittest.TestCase):
+    @patch("main.requests.post")
+    def test_extracts_url_from_files_list_response(self, post):
+        response = SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "success": True,
+                "files": [{"name": "clip.mp4", "size": 11, "url": "https://u.pone.rs/abc123.mp4"}],
+            },
+            text="",
+            url=main.PONE_RS_UPLOAD_URL,
+        )
+        post.return_value = response
+
+        result = main.upload_to_poners(b"video bytes", "clip.mp4", "video/mp4")
+
+        self.assertEqual(result, "https://u.pone.rs/abc123.mp4")
+        args, kwargs = post.call_args
+        self.assertEqual(args[0], main.PONE_RS_UPLOAD_URL)
+        self.assertIn("files[]", kwargs["files"])
+
+    @patch("main.requests.post")
+    def test_extracts_url_from_nested_data_response(self, post):
+        response = SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {"success": True, "data": {"url": "https://u.pone.rs/nested.mp4"}},
+            text="",
+            url=main.PONE_RS_UPLOAD_URL,
+        )
+        post.return_value = response
+
+        self.assertEqual(
+            main.upload_to_poners(b"video bytes"),
+            "https://u.pone.rs/nested.mp4",
+        )
+
+    @patch("main.requests.post")
+    def test_rejected_upload_returns_none(self, post):
+        """pone.rs reports failures with HTTP 200, so success:false must not be
+        mistaken for a successful upload."""
+        response = SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {"success": False, "errorcode": 403, "description": "Rate limited"},
+            text="",
+            url=main.PONE_RS_UPLOAD_URL,
+        )
+        post.return_value = response
+
+        self.assertIsNone(main.upload_to_poners(b"video bytes"))
+
+    @patch("main.requests.post")
+    def test_foreign_host_is_not_accepted_as_archive_url(self, post):
+        response = SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {"success": True, "files": [{"url": "https://evil.example.com/clip.mp4"}]},
+            text="",
+            url=main.PONE_RS_UPLOAD_URL,
+        )
+        post.return_value = response
+
+        self.assertIsNone(main.upload_to_poners(b"video bytes"))
+
+
 class OversizedClipTests(unittest.TestCase):
     def setUp(self):
         self.clip_url = "https://medal.tv/clips/test-clip"
@@ -82,9 +145,31 @@ class OversizedClipTests(unittest.TestCase):
         self.assertIsNone(post.call_args.kwargs["video_bytes"])
         payload = post.call_args.args[0]
         embed = payload["embeds"][0]
-        self.assertIn("pone.rs Archive", [field["name"] for field in embed["fields"]])
-        self.assertNotIn("Uploadbay Archive", [field["name"] for field in embed["fields"]])
-        self.assertEqual(payload["content"], "[Uploadbay Archive](https://uploadbay.net/clip)")
+        field_names = [field["name"] for field in embed["fields"]]
+        # Both archive links must live inside the embed, not in the message body.
+        self.assertIn("pone.rs Archive", field_names)
+        self.assertIn("Uploadbay Archive", field_names)
+        self.assertNotIn("https://uploadbay.net/clip", payload.get("content", ""))
+        self.assertNotIn("https://pone.rs/clip", payload.get("content", ""))
+        save_processed.assert_called_once_with(self.clip_url)
+
+    def test_poners_failure_falls_back_to_uploadbay(self):
+        patches = self._patch_common()
+        with patches[0], patches[1], patches[2], patches[4] as save_processed, \
+                patch.object(main, "upload_to_poners", return_value=None), \
+                patch.object(main, "upload_to_uploadbay", return_value="https://uploadbay.net/clip") as uploadbay, \
+                patch.object(main, "post_to_discord", return_value=self.success_response) as post:
+            result = asyncio.run(main.process_medal_url(self.clip_url))
+
+        self.assertTrue(result)
+        # A failed pone.rs upload must not leave the clip without any archive.
+        uploadbay.assert_called_once()
+        payload = post.call_args.args[0]
+        embed = payload["embeds"][0]
+        field_names = [field["name"] for field in embed["fields"]]
+        self.assertIn("Uploadbay Archive", field_names)
+        self.assertNotIn("pone.rs Archive", field_names)
+        self.assertIn("Archive Notice", field_names)
         save_processed.assert_called_once_with(self.clip_url)
 
     def test_discord_size_rejection_retries_as_link_only_and_marks_archived(self):
@@ -113,7 +198,7 @@ class OversizedClipTests(unittest.TestCase):
         self.assertEqual(post.call_count, 2)
         self.assertEqual(post.call_args_list[0].kwargs["video_bytes"], self.download_response.content)
         self.assertEqual(post.call_args_list[1].args[0]["embeds"][0]["description"],
-                         "This clip is too large to attach to Discord; use the archive links below.")
+                         "This clip is too large to attach to Discord; open the archive links in this embed.")
         save_processed.assert_called_once_with(self.clip_url)
 
 

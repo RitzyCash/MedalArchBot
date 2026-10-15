@@ -24,10 +24,21 @@ DB_FILE = "processed_clips.json"
 DISCORD_MAX_UPLOAD_BYTES = int(os.getenv("DISCORD_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
 
 PONE_RS_UPLOAD_URL = "https://pone.rs/upload"
+PONE_RS_ROOT_URL = "https://pone.rs/"
 UPLOADBAY_UPLOAD_URL = "https://uploadbay.net/upload.php"
 UPLOADBAY_ROOT_URL = "https://uploadbay.net/"
 UPLOAD_TIMEOUT = (10, 300)
 DOWNLOAD_TIMEOUT = (10, 180)
+
+# Which archive copy plays in the message when a clip is too large to attach to
+# Discord. Discord only renders its own video player for a direct file link
+# placed in the message body, so the bot resolves one of these share links to a
+# playable URL. "uploadbay" (default) plays the Uploadbay copy, "poners" plays
+# the pone.rs copy, and "none" posts plain links with no player.
+VIDEO_EMBED_SOURCE = os.getenv("DISCORD_VIDEO_EMBED_SOURCE", "uploadbay").strip().lower()
+VIDEO_EMBED_INTRO = "Too large to attach to Discord | The clip is archived externally and plays from the message above."
+VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov", ".m4v")
+VIDEO_PROBE_TIMEOUT = (10, 30)
 
 # --- DATABASE HELPERS ---
 def load_processed_clips():
@@ -52,24 +63,84 @@ def save_processed_clip(medal_url):
 
 
 # --- EXTERNAL ARCHIVE UPLOADERS ---
+def _normalize_poners_url(candidate):
+    """Accept only share URLs hosted by pone.rs, not its upload form URL."""
+    if not isinstance(candidate, str):
+        return None
+
+    candidate = html.unescape(candidate.strip()).rstrip(".,;)]}")
+    if not candidate:
+        return None
+
+    if candidate.startswith("//"):
+        candidate = "https:" + candidate
+    elif candidate.startswith("/"):
+        candidate = urljoin(PONE_RS_ROOT_URL, candidate)
+    elif re.match(r"^(?:[\w-]+\.)*pone\.rs(?:/|$)", candidate, re.IGNORECASE):
+        candidate = "https://" + candidate
+
+    parsed = urlparse(candidate)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if host != "pone.rs" and not host.endswith(".pone.rs"):
+        return None
+    if parsed.path.rstrip("/").lower() in ("", "/upload"):
+        return None
+    return candidate
+
+
+def _extract_poners_url(response):
+    """Extract the archive URL from pone.rs' JSON, plain-text, or redirect response."""
+    try:
+        response_data = response.json()
+    except (ValueError, TypeError, AttributeError):
+        response_data = None
+
+    if isinstance(response_data, dict):
+        # pone.rs reports failures with HTTP 200 and a success flag, so a
+        # rejected upload must be surfaced instead of silently discarded.
+        if response_data.get("success") is False:
+            reason = (
+                response_data.get("description")
+                or response_data.get("error")
+                or response_data.get("errorcode")
+                or "unknown error"
+            )
+            print(f"[ERROR] pone.rs rejected the upload: {reason}")
+
+    for candidate in _iter_upload_url_candidates(response_data):
+        upload_url = _normalize_poners_url(candidate)
+        if upload_url:
+            return upload_url
+
+    response_text = getattr(response, "text", "") or ""
+    text_urls = re.findall(
+        r'''https?://(?:[\w-]+\.)*pone\.rs[^\s<>"']*''',
+        response_text,
+        re.IGNORECASE,
+    )
+    for candidate in text_urls:
+        upload_url = _normalize_poners_url(candidate)
+        if upload_url:
+            return upload_url
+
+    # Some upload handlers redirect to the share page after saving the file.
+    upload_url = _normalize_poners_url(getattr(response, "url", "") or "")
+    if upload_url:
+        return upload_url
+    return None
+
+
 def upload_to_poners(video_bytes, filename="clip.mp4", content_type="video/mp4"):
     try:
         files = {"files[]": (filename, video_bytes, content_type)}
         res = requests.post(PONE_RS_UPLOAD_URL, files=files, timeout=UPLOAD_TIMEOUT)
         res.raise_for_status()
-        data = res.json()
-
-        if isinstance(data, list) and data:
-            return data[0].get("url") if isinstance(data[0], dict) else None
-        if isinstance(data, dict):
-            direct_url = data.get("url")
-            if direct_url:
-                return direct_url
-            uploaded_files = data.get("files")
-            if isinstance(uploaded_files, list) and uploaded_files and isinstance(uploaded_files[0], dict):
-                return uploaded_files[0].get("url")
-            if isinstance(uploaded_files, dict):
-                return uploaded_files.get("url")
+        upload_url = _extract_poners_url(res)
+        if upload_url:
+            return upload_url
+        print("[ERROR] pone.rs accepted the request, but no archive URL was found in its response.")
     except Exception as e:
         print(f"[ERROR] pone.rs upload failed: {e}")
     return None
@@ -189,8 +260,83 @@ def upload_to_uploadbay(video_bytes, filename="clip.mp4", content_type="video/mp
     return None
 
 
+# --- VIDEO EMBED (DISCORD NATIVE PLAYER) ---
+def _looks_like_video_url(url):
+    return urlparse(url).path.lower().endswith(VIDEO_EXTENSIONS)
+
+
+def _direct_video_candidates(share_url, filename=""):
+    """Build the direct-file URLs that could hold the archived video.
+
+    Discord's media proxy only plays a URL that points straight at a video
+    file. Uploadbay hands out direct links of the form
+    https://uploadbay.net/uploads/<id>.mp4, so the extension is normally
+    already there; if the response ever drops it, it can be restored from
+    the clip's own file name.
+    """
+    if not share_url:
+        return []
+
+    if _looks_like_video_url(share_url):
+        return [share_url]
+
+    parsed = urlparse(share_url)
+    extension = os.path.splitext(filename or "")[1].lower()
+    if extension and re.search(r"/uploads/[^/]+$", parsed.path, re.IGNORECASE):
+        return [share_url + extension]
+    return []
+
+
+def _probe_video_url(url):
+    """Check that a URL really serves a video, so Discord can play it."""
+    try:
+        res = requests.get(
+            url,
+            headers={"Range": "bytes=0-0", "Accept": "video/*"},
+            timeout=VIDEO_PROBE_TIMEOUT,
+            stream=True,
+        )
+    except requests.RequestException as e:
+        print(f"[WARNING] Video embed probe failed for {url}: {e}")
+        return False
+
+    try:
+        headers = getattr(res, "headers", None) or {}
+        content_type = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        status_code = getattr(res, "status_code", 0)
+        playable = status_code in (200, 206) and content_type.startswith("video/")
+        if not playable:
+            print(
+                f"[WARNING] {url} did not serve a video "
+                f"(status {status_code}, type {content_type or 'unknown'})."
+            )
+        return playable
+    except Exception as e:
+        print(f"[WARNING] Video embed probe failed for {url}: {e}")
+        return False
+    finally:
+        close = getattr(res, "close", None)
+        if callable(close):
+            close()
+
+
+def resolve_video_embed_url(share_url, filename=""):
+    """Return a direct, playable video URL for a share link, or None."""
+    for candidate in _direct_video_candidates(share_url, filename):
+        if _probe_video_url(candidate):
+            return candidate
+    return None
+
+
 # --- DISCORD WEBHOOK HELPERS ---
-def make_discord_payload(clip_data, medal_url, poners_url=None, uploadbay_url=None, external_only=False):
+def make_discord_payload(
+    clip_data,
+    medal_url,
+    poners_url=None,
+    uploadbay_url=None,
+    external_only=False,
+    archive_notes=None,
+):
     title = str(clip_data.get("title") or "Untitled Clip")[:256]
     creator = str(clip_data.get("creator") or "Unknown User")[:1024]
     fields = [
@@ -198,8 +344,15 @@ def make_discord_payload(clip_data, medal_url, poners_url=None, uploadbay_url=No
         {"name": "Uploaded On", "value": str(clip_data.get("upload_date") or "Unknown Date")[:1024], "inline": True},
         {"name": "Source Link", "value": f"[Original Clip]({medal_url})", "inline": True},
     ]
+    # Both archive copies live inside the embed. A bare URL in the message body
+    # makes Discord render an unfurl preview card, whereas a link inside an
+    # embed field stays a clean, clickable link with no preview underneath.
     if poners_url:
         fields.append({"name": "pone.rs Archive", "value": f"[Open archived clip]({poners_url})", "inline": False})
+    if uploadbay_url:
+        fields.append({"name": "Uploadbay Archive", "value": f"[Open archived clip]({uploadbay_url})", "inline": False})
+    for note in archive_notes or []:
+        fields.append({"name": "Archive Notice", "value": str(note)[:1024], "inline": False})
 
     embed = {
         "title": title,
@@ -207,14 +360,33 @@ def make_discord_payload(clip_data, medal_url, poners_url=None, uploadbay_url=No
         "fields": fields,
     }
     if external_only:
-        embed["description"] = "This clip is too large to attach to Discord; use the archive links below."
+        embed["description"] = "This clip is too large to attach to Discord. It was uploaded outside of Discord."
 
     payload = {"embeds": [embed]}
-    if uploadbay_url:
-        # Keep this as message content rather than an embed field. Markdown keeps
-        # the link clickable without Discord generating a URL-preview embed.
-        payload["content"] = f"[Uploadbay Archive]({uploadbay_url})"
+    if uploadbay_url or external_only:
+        # Plain text only, and deliberately no URL: Discord does not render its
+        # own media embed for a message that already carries an embed, so the
+        # video player is posted as a separate message (see post_video_to_discord).
+        payload["content"] = VIDEO_EMBED_INTRO
     return payload
+
+
+def post_video_to_discord(video_url):
+    """Post the archived clip on its own message so Discord plays it.
+
+    Discord only renders its own media embed for a message that contains
+    nothing but the link. A message that already carries an embed gets the
+    embed only, so the player has to be posted separately.
+    """
+    if not WEBHOOK_URL:
+        print("[ERROR] DISCORD_WEBHOOK_URL is not configured.")
+        return None
+
+    try:
+        return requests.post(WEBHOOK_URL, json={"content": video_url}, timeout=DOWNLOAD_TIMEOUT)
+    except requests.RequestException as e:
+        print(f"[ERROR] Discord video post failed: {e}")
+        return None
 
 
 def post_to_discord(payload, video_bytes=None, filename="clip.mp4", content_type="video/mp4"):
@@ -341,8 +513,12 @@ async def process_medal_url(medal_url):
 
     print("[INFO] Uploading backup copy to pone.rs...")
     poners_url = upload_to_poners(video_bytes, filename, content_type)
+    archive_notes = []
     if poners_url:
         print(f"[SUCCESS] pone.rs Backup URL: {poners_url}")
+    else:
+        print("[WARNING] pone.rs archive failed; falling back to Uploadbay for this clip.")
+        archive_notes.append("pone.rs failed to upload, only UploadBay worked. Tell Swift about this!")
 
     exceeds_configured_limit = len(video_bytes) > DISCORD_MAX_UPLOAD_BYTES
     uploadbay_url = None
@@ -351,12 +527,67 @@ async def process_medal_url(medal_url):
             f"[INFO] Clip is {len(video_bytes)} bytes, over the Discord attachment limit "
             f"({DISCORD_MAX_UPLOAD_BYTES} bytes); skipping the Discord file upload."
         )
-        print("[INFO] Uploading a second archive copy to Uploadbay...")
+    if exceeds_configured_limit or not poners_url:
+        # Uploadbay is a second archive copy for oversized clips, and the
+        # fallback archive whenever the pone.rs upload did not produce a link.
+        if exceeds_configured_limit:
+            print("[INFO] Uploading a second archive copy to Uploadbay...")
+        else:
+            print("[INFO] Uploading a fallback archive copy to Uploadbay...")
         uploadbay_url = upload_to_uploadbay(video_bytes, filename, content_type)
 
         if not poners_url and not uploadbay_url:
             print("[ERROR] No external archive upload succeeded; leaving the clip unprocessed for retry.")
             return False
+
+    # Resolved lazily: only a clip that is not attached to Discord gets a video
+    # player, and the source is probed at most once per clip.
+    video_embed_url = None
+    video_embed_resolved = False
+
+    def resolve_video_embed():
+        nonlocal video_embed_url, video_embed_resolved
+        if video_embed_resolved:
+            return video_embed_url
+        video_embed_resolved = True
+
+        source = VIDEO_EMBED_SOURCE
+        if source not in ("uploadbay", "poners"):
+            if source not in ("none", ""):
+                print(f"[WARNING] Unknown DISCORD_VIDEO_EMBED_SOURCE '{source}'; posting links only.")
+            return None
+
+        share_url = uploadbay_url if source == "uploadbay" else poners_url
+        if not share_url:
+            print(f"[WARNING] No {source} archive link is available for the video player.")
+            return None
+
+        video_embed_url = resolve_video_embed_url(share_url, filename)
+        if video_embed_url:
+            print(f"[SUCCESS] Video player URL: {video_embed_url}")
+        else:
+            print("[WARNING] No playable direct video URL was found; posting archive links only.")
+        return video_embed_url
+
+    def post_video_message(video_url):
+        """Post the clip on its own message so Discord renders a video player.
+
+        This is a separate webhook call on purpose: Discord does not render
+        its media embed for a message that already carries an embed. It is
+        sent before the archive embed, so the clip plays above the details.
+        """
+        if not video_url:
+            return
+        print("[INFO] Posting the clip as a separate message so Discord plays it...")
+        res = post_video_to_discord(video_url)
+        if discord_post_succeeded(res):
+            print("[SUCCESS] Posted the video message to Discord.")
+        else:
+            status = getattr(res, "status_code", None)
+            print(
+                f"[WARNING] The video message could not be posted (status {status}); "
+                "the archive links in the embed below are unaffected."
+            )
 
     payload = make_discord_payload(
         clip_data,
@@ -364,7 +595,11 @@ async def process_medal_url(medal_url):
         poners_url=poners_url,
         uploadbay_url=uploadbay_url,
         external_only=exceeds_configured_limit,
+        archive_notes=archive_notes,
     )
+    if exceeds_configured_limit:
+        # The player goes out first so the clip plays above the archive embed.
+        post_video_message(resolve_video_embed())
     post_res = post_to_discord(
         payload,
         video_bytes=None if exceeds_configured_limit else video_bytes,
@@ -381,7 +616,9 @@ async def process_medal_url(medal_url):
     # Discord rejects an attachment for its size, retry as a link-only embed.
     if not exceeds_configured_limit and is_discord_upload_too_large(post_res):
         print("[INFO] Discord rejected the attachment as too large; retrying with archive links only.")
-        uploadbay_url = upload_to_uploadbay(video_bytes, filename, content_type)
+        if not uploadbay_url:
+            print("[INFO] Uploading an archive copy to Uploadbay for the link-only post...")
+            uploadbay_url = upload_to_uploadbay(video_bytes, filename, content_type)
         if not poners_url and not uploadbay_url:
             print("[ERROR] No external archive upload succeeded; leaving the clip unprocessed for retry.")
             return False
@@ -392,7 +629,10 @@ async def process_medal_url(medal_url):
             poners_url=poners_url,
             uploadbay_url=uploadbay_url,
             external_only=True,
+            archive_notes=archive_notes,
         )
+        # The player goes out first so the clip plays above the archive embed.
+        post_video_message(resolve_video_embed())
         link_post_res = post_to_discord(link_payload)
         if discord_post_succeeded(link_post_res):
             print("[SUCCESS] Posted link-only archive to Discord successfully!")

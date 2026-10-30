@@ -402,8 +402,131 @@ class OversizedClipTests(unittest.TestCase):
         self.assertEqual(post.call_count, 2)
         self.assertEqual(post.call_args_list[0].kwargs["video_bytes"], self.download_response.content)
         self.assertEqual(post.call_args_list[1].args[0]["embeds"][0]["description"],
-                         "This clip is too large to attach to Discord; open the archive links in this embed.")
+                         "This clip is too large to attach to Discord. It was uploaded outside of Discord.")
         save_processed.assert_called_once_with(self.clip_url)
+
+
+class MemoryOptimizationTests(unittest.TestCase):
+    def test_streaming_download_uses_disk_buffer_and_closes_after_processing(self):
+        chunks = [b"a" * 65536, b"b" * 65536, b"tail"]
+        expected_bytes = b"".join(chunks)
+
+        class StreamingDownloadResponse:
+            status_code = 200
+            closed = False
+
+            def raise_for_status(self):
+                pass
+
+            def iter_content(self, chunk_size=65536):
+                yield from chunks
+
+            def close(self):
+                self.closed = True
+
+        download_res = StreamingDownloadResponse()
+        clip_data = {
+            "title": "Streamed clip",
+            "creator": "Streamer",
+            "upload_date": "2026-10-25",
+            "video_url": "https://video.example/stream.mp4",
+            "filename": "clip.mp4",
+            "content_type": "video/mp4",
+        }
+        observed_buffers = []
+
+        def fake_poners(video_bytes, filename="clip.mp4", content_type="video/mp4"):
+            observed_buffers.append(video_bytes)
+            stream = main._as_binary_stream(video_bytes)
+            self.assertEqual(stream.read(), expected_bytes)
+            return "https://u.pone.rs/stream.mp4"
+
+        def fake_post_to_discord(payload, video_bytes=None, filename="clip.mp4", content_type="video/mp4"):
+            stream = main._as_binary_stream(video_bytes)
+            self.assertEqual(stream.read(), expected_bytes)
+            return SimpleNamespace(status_code=204, text="")
+
+        with patch.object(main, "load_processed_clips", return_value=set()), \
+                patch.object(main, "get_medal_clip_data", return_value=clip_data), \
+                patch.object(main.requests, "get", return_value=download_res), \
+                patch.object(main, "upload_to_poners", side_effect=fake_poners), \
+                patch.object(main, "post_to_discord", side_effect=fake_post_to_discord), \
+                patch.object(main, "save_processed_clip") as save_processed:
+            result = asyncio.run(main.process_medal_url("https://medal.tv/clips/stream-test"))
+
+        self.assertTrue(result)
+        self.assertTrue(download_res.closed)
+        self.assertEqual(len(observed_buffers), 1)
+        self.assertIsInstance(observed_buffers[0], main._TempVideoBuffer)
+        self.assertTrue(observed_buffers[0]._closed)
+        save_processed.assert_called_once_with("https://medal.tv/clips/stream-test")
+
+    def test_multipart_plan_streams_without_reading_file_into_memory_upfront(self):
+        with main._TempVideoBuffer() as buf:
+            buf.write(b"0123456789abcdef" * 1024)
+            buf.seek(0)
+            ct_header, total_len, segments = main._prepare_multipart_plan(
+                {"payload_json": '{"embeds":[]}'},
+                {"file": ("clip.mp4", buf, "video/mp4")},
+            )
+            self.assertTrue(ct_header.startswith("multipart/form-data; boundary="))
+            self.assertGreater(total_len, len(buf))
+            # File position stays at 0 until the socket sender streams chunks.
+            self.assertEqual(buf.tell(), 0)
+
+    def test_extract_medal_via_api_parses_metadata_without_importing_yt_dlp(self):
+        api_response = SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "contentTitle": "Clutch clip",
+                "created": 1651628243000,
+                "contentUrl": "https://cdn.medal.tv/source/clip123.mp4",
+                "poster": {"displayName": "Aciel"},
+            },
+            close=lambda: None,
+        )
+        with patch.object(main._RequestsShim, "get", return_value=api_response):
+            data = main.get_medal_clip_data("https://medal.tv/games/valorant/clips/jTBFnLKdLy15K")
+
+        self.assertEqual(
+            data,
+            {
+                "title": "Clutch clip",
+                "creator": "Aciel",
+                "upload_date": "2022-05-04",
+                "video_url": "https://cdn.medal.tv/source/clip123.mp4",
+                "filename": "clip.mp4",
+                "content_type": "video/mp4",
+            },
+        )
+
+    def test_discord_intents_omit_guilds_cache_by_default(self):
+        intents = main.discord.Intents.default()
+        intents.message_content = True
+        self.assertFalse(intents.guilds)
+        self.assertTrue(intents.guild_messages)
+        self.assertTrue(intents.message_content)
+        self.assertEqual(intents.value & (1 << 0), 0)
+
+    def test_channel_history_iterator_yields_oldest_first_across_batches(self):
+        batches = [
+            # Discord returns newest-first within each batch even with ?after=
+            [
+                {"id": "102", "content": "second", "author": {"id": "1", "username": "u"}},
+                {"id": "101", "content": "first", "author": {"id": "1", "username": "u"}},
+            ]
+        ]
+        fake_client = main.discord.Client()
+        with patch.object(fake_client, "_api_get", side_effect=batches) as api_get:
+            channel = main._DiscordChannel(999, fake_client)
+
+            async def collect():
+                return [m.content async for m in channel.history(limit=200, oldest_first=True)]
+
+            messages = main._run_coroutine(collect())
+
+        self.assertEqual(messages, ["first", "second"])
+        api_get.assert_called_once_with("/channels/999/messages?limit=100&after=0")
 
 
 if __name__ == "__main__":
